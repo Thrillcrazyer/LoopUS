@@ -222,3 +222,7 @@ __marimo__/
 !tests/
 tests/*
 !tests/test_download_data.py
+checkpoints_sft/
+checkpoints_mm_sft/
+checkpoints_mm_sft_v2/
+checkpoints_mm_sft_v3/

@@ -130,6 +130,21 @@ class EscapeKeyWatcher:
                 self._abort_event.set()
                 return
 
+def apply_halting_strategy(model: LDSForCausalLM, args: argparse.Namespace, value: str) -> None:
+    normalized = value.strip().lower()
+    if normalized not in {"threshold", "cdf", "convergence"}:
+        raise ValueError("halting-strategy must be one of: threshold, cdf, convergence")
+    args.halting_strategy = normalized
+    model.halting_strategy = normalized
+    model.config.halting_strategy = normalized
+
+
+def apply_convergence_epsilon(model: LDSForCausalLM, args: argparse.Namespace, value: float) -> None:
+    if value <= 0.0:
+        raise ValueError("convergence-epsilon must be > 0.0")
+    args.convergence_epsilon = value
+    model.convergence_epsilon = value
+    model.config.convergence_epsilon = value
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Simple chat/inference for an SFT-trained LDS model")
@@ -192,7 +207,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-history-turns",
         type=int,
-        default=8,
+        default=100,
         help="How many recent user/assistant turns to keep in CLI chat mode",
     )
     parser.add_argument(
@@ -215,12 +230,29 @@ def parse_args() -> argparse.Namespace:
         default=0.6,
         help="Override LDS halting threshold",
     )
-    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--repetition-penalty", type=float, default=1.05)
     parser.add_argument("--greedy", action="store_true", help="Disable sampling")
+    parser.add_argument("--max-context", type=int, default=32000)
+    
+    
+    parser.add_argument(
+        "--halting-strategy",
+        type=str,
+        default="threshold",
+        choices=["threshold", "cdf", "convergence"],
+        help="LDS halting strategy (threshold, cdf, or convergence)",
+    )
+    parser.add_argument(
+        "--convergence-epsilon",
+        type=float,
+        default=0.02,
+        help="Relative L2 velocity threshold for convergence halting strategy",
+    )
+    
     return parser.parse_args()
 
 
@@ -363,6 +395,17 @@ def load_model(args: argparse.Namespace) -> tuple[LDSForCausalLM, AutoTokenizer]
     if args.q_stop_threshold is not None:
         model.q_threshold = args.q_stop_threshold
         model.config.q_threshold = args.q_stop_threshold
+    if args.halting_strategy is not None:
+        model.halting_strategy = args.halting_strategy
+        model.config.halting_strategy = args.halting_strategy
+    if args.convergence_epsilon is not None:
+        model.convergence_epsilon = args.convergence_epsilon
+        model.config.convergence_epsilon = args.convergence_epsilon  
+    
+        
+    # Ensure custom LoopUS modules (SelectiveGate, q_head) are on target device & dtype
+    if device_map != "auto":
+        model.to(device=device_map, dtype=torch_dtype)
 
     model.set_runtime_stats_enabled(not args.no_runtime_stats)
     model.reset_runtime_stats()
@@ -450,7 +493,9 @@ def build_settings_table(model: LDSForCausalLM, args: argparse.Namespace) -> Tab
     table = Table.grid(padding=(0, 1))
     table.add_column(style="bold yellow")
     table.add_column(style="white")
+    table.add_row("halting-strategy", str(getattr(model, "halting_strategy", args.halting_strategy)))
     table.add_row("q-stop-threshold", f"{float(getattr(model, 'q_threshold', args.q_stop_threshold)):.2f}")
+    table.add_row("convergence-epsilon", f"{float(getattr(model, 'convergence_epsilon', args.convergence_epsilon)):.4f}")
     table.add_row("n-recursion", str(int(model.N)))
     table.add_row("device", str(get_input_device(model)))
     return table
@@ -475,7 +520,15 @@ def build_header_panel(model: LDSForCausalLM, args: argparse.Namespace) -> Panel
     header.append("  ")
     header.append(f"N={model.N}", style="green")
     header.append("  ")
-    header.append(f"q={float(getattr(model, 'q_threshold', 0.0)):.2f}", style="yellow")
+    
+    strategy = str(getattr(model, "halting_strategy", args.halting_strategy))
+    header.append(f"mode={strategy}", style="bold cyan")
+    header.append("  ")
+    if strategy == "convergence":
+        header.append(f"eps={float(getattr(model, 'convergence_epsilon', 0.02)):.3f}", style="yellow")
+    else:
+        header.append(f"q={float(getattr(model, 'q_threshold', 0.0)):.2f}", style="yellow")
+    
     return Panel(header, title="LDS Chat CLI", border_style="bright_blue")
 
 
@@ -625,7 +678,7 @@ def render_chat_cli(
     live_state: LiveGenerationState | None = None,
 ) -> Group:
     footer = Text(
-        "Commands: /reset  /stats  /settings  /set q-stop-threshold <value>  /exit  |  During generation: ESC to stop",
+        "Commands: /reset  /stats  /settings  /set strategy <threshold|cdf|convergence>  /set eps <val>  /set q <val>  /exit  |  ESC to stop",
         style="dim",
     )
     return Group(
@@ -789,6 +842,7 @@ def generate_once(
         repetition_penalty=args.repetition_penalty,
         step_callback=handle_generation_step,
         stop_callback=stop_callback,
+        max_context=args.max_context
     )
     new_tokens = output_ids[0, input_ids.shape[1]:]
     return tokenizer.decode(new_tokens, skip_special_tokens=True).strip(), before_stats
@@ -894,12 +948,13 @@ def run_interactive(model: LDSForCausalLM, tokenizer, args: argparse.Namespace) 
         if prompt.lower() == "/settings":
             show_settings_panel(console, model, args)
             continue
-        if prompt.lower().startswith("/set "):
+        
+        if prompt.lower() == "/set" or prompt.lower().startswith("/set "):
             parts = prompt.split(maxsplit=2)
             if len(parts) != 3:
                 console.print(
                     Panel(
-                        "Usage: /set q-stop-threshold <value>",
+                        "Usage: /set <q-stop-threshold|halting-strategy|convergence-epsilon> <value>",
                         title="Invalid Setting Command",
                         border_style="red",
                     )
@@ -908,30 +963,31 @@ def run_interactive(model: LDSForCausalLM, tokenizer, args: argparse.Namespace) 
 
             setting_name = parts[1].strip().lower()
             raw_value = parts[2].strip()
-            if setting_name not in {"q-stop-threshold", "q_threshold", "q"}:
-                console.print(
-                    Panel(
-                        f"Unsupported setting: {setting_name}",
-                        title="Invalid Setting",
-                        border_style="red",
-                    )
-                )
-                continue
-
             try:
-                apply_q_stop_threshold(model, args, float(raw_value))
+                if setting_name in {"q-stop-threshold", "q_threshold", "q"}:
+                    apply_q_stop_threshold(model, args, float(raw_value))
+                    msg = f"q-stop-threshold updated to {args.q_stop_threshold:.2f}"
+                elif setting_name in {"halting-strategy", "halting_strategy", "strategy"}:
+                    apply_halting_strategy(model, args, raw_value)
+                    msg = f"halting-strategy updated to {args.halting_strategy}"
+                elif setting_name in {"convergence-epsilon", "convergence_epsilon", "eps"}:
+                    apply_convergence_epsilon(model, args, float(raw_value))
+                    msg = f"convergence-epsilon updated to {args.convergence_epsilon:.4f}"
+                else:
+                    console.print(
+                        Panel(
+                            f"Unsupported setting: {setting_name}",
+                            title="Invalid Setting",
+                            border_style="red",
+                        )
+                    )
+                    continue
             except ValueError as error:
                 console.print(Panel(str(error), title="Invalid Value", border_style="red"))
                 continue
 
             redraw_chat_screen(console, model, args, history)
-            console.print(
-                Panel(
-                    f"q-stop-threshold updated to {args.q_stop_threshold:.2f}",
-                    title="Setting Updated",
-                    border_style="green",
-                )
-            )
+            console.print(Panel(msg, title="Setting Updated", border_style="green"))
             continue
 
         history.append({"role": "user", "content": prompt})

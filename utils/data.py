@@ -118,7 +118,9 @@ def _tokenize_sft_chat(
     messages: list[dict],
     tokenizer: PreTrainedTokenizer,
     max_length: int = 2048,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bos: str = "<s>",
+    eos: str = "</s>",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Tokenize a chat conversation with assistant-only label masking."""
     if not hasattr(tokenizer, "apply_chat_template"):
         return _tokenize_text(tokenizer, _messages_to_text(messages), max_length)
@@ -130,18 +132,33 @@ def _tokenize_sft_chat(
         return_dict=False,
     )
 
+    if not full_ids:
+        return None
+
     label_mask = [False] * len(full_ids)
 
-    im_start_id = tokenizer.convert_tokens_to_ids("<|im_start|>")
-    im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    # Check for ChatML special tokens presence
+    im_start_id = tokenizer.convert_tokens_to_ids(bos)
+    im_end_id = tokenizer.convert_tokens_to_ids(eos)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+
     has_chatml = (
         im_start_id is not None
-        and im_start_id != getattr(tokenizer, "unk_token_id", None)
+        and im_start_id != unk_id
         and im_end_id is not None
-        and im_end_id != getattr(tokenizer, "unk_token_id", None)
+        and im_end_id != unk_id
+    )
+
+    # Check for Mistral/Tekken [/INST] token presence
+    inst_end_id = tokenizer.convert_tokens_to_ids("[/INST]")
+    has_inst = (
+        inst_end_id is not None
+        and inst_end_id != unk_id
+        and inst_end_id in full_ids
     )
 
     if has_chatml:
+        # Branch A: ChatML standard format (<|im_start|>role\n...)
         newline_ids = tokenizer.encode("\n", add_special_tokens=False)
         newline_id = newline_ids[0] if newline_ids else None
 
@@ -169,11 +186,32 @@ def _tokenize_sft_chat(
                 cursor = end_cursor + 1
             else:
                 cursor += 1
+
+    elif has_inst:
+        # Branch B: Tekken / Voxtral / Mistral / Llama ([INST] ... [/INST] response </s>)
+        eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 2
+
+        in_assistant = False
+        for idx, token_id in enumerate(full_ids):
+            if token_id == inst_end_id:
+                in_assistant = True
+                continue  # Skip [/INST] token itself from loss target
+
+            if in_assistant:
+                label_mask[idx] = True
+                if token_id == eos_id:
+                    in_assistant = False
+
     else:
+        # Branch C: Fallback (train on full sequence if no role markers are detected)
         label_mask = [True] * len(full_ids)
 
-    return _build_sft_tensors(full_ids, label_mask, tokenizer, max_length)
+    # Guard against NaN: drop sample if no tokens are marked for loss calculation
+    seq_len = min(len(full_ids), max_length)
+    if not any(label_mask[:seq_len]):
+        return None
 
+    return _build_sft_tensors(full_ids, label_mask, tokenizer, max_length)
 
 class _BaseStreamingDataset(IterableDataset):
     """Shared Hugging Face streaming wrapper for tokenized iterable datasets."""

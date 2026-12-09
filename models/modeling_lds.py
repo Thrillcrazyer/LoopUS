@@ -215,7 +215,14 @@ def _build_attention_mask_mapping(
         "past_key_values": past_key_values,
         "position_ids": position_ids,
     }
-    full_attention_mask = create_causal_mask(**mask_kwargs)
+    # full_attention_mask = create_causal_mask(**mask_kwargs)
+
+    # safer
+    import inspect
+    sig = inspect.signature(create_causal_mask)
+    filtered_kwargs = {k: v for k, v in mask_kwargs.items() if k in sig.parameters}
+    full_attention_mask = create_causal_mask(**filtered_kwargs)    
+        
     sliding_window = getattr(config, "sliding_window", None) or getattr(config, "attention_chunk_size", None)
     if sliding_window is not None:
         sliding_attention_mask = create_sliding_window_causal_mask(**mask_kwargs)
@@ -272,7 +279,8 @@ class EncoderBlock(nn.Module):
         
     def forward(
         self,
-        input_ids: torch.LongTensor,
+        input_ids: Optional[torch.LongTensor] = None,
+        input_embeds: Optional[torch.FloatTensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         cache_position: Optional[torch.LongTensor] = None,
@@ -281,15 +289,19 @@ class EncoderBlock(nn.Module):
     ):
         # Move inputs to the same device as embed_tokens weights
         embed_device = cast(torch.device, self.embed_tokens.weight.device)
-        input_ids = cast(torch.LongTensor, input_ids.to(embed_device))
+        
         if attention_mask is not None:
             attention_mask = attention_mask.to(embed_device)
 
-        # Embedding
-        hidden_states = self.embed_tokens(input_ids)
-        if self.embed_dropout is not None:
-            hidden_states = self.embed_dropout(hidden_states)
-
+        if input_embeds is None and input_ids is not None:
+            input_ids = cast(torch.LongTensor, input_ids.to(embed_device))
+            # Embedding
+            hidden_states = self.embed_tokens(input_ids)
+            if self.embed_dropout is not None:
+                hidden_states = self.embed_dropout(hidden_states)
+        else:
+            hidden_states = input_embeds.to(embed_device)
+            
         if cache_position is None:
             cache_position = self._get_cache_position(hidden_states.shape[1], hidden_states.device)
         if position_ids is None:
@@ -1136,7 +1148,12 @@ class LDSForCausalLM(nn.Module, GenerationMixin):
                 # --- Strategy: convergence (no q_head needed) ---
                 if halting_strategy == "convergence":
                     cur_hidden_last = hidden_states[:, -1, :].detach()
-                    delta = (cur_hidden_last - prev_hidden_last).norm(dim=-1)
+                    
+                    cur_f = cur_hidden_last.float()
+                    prev_f = prev_hidden_last.float()
+                    
+                    delta = (cur_f - prev_f).norm(dim=-1) / prev_f.norm(dim=-1).clamp(min=1e-6)
+                    
                     epsilon = getattr(self, "convergence_epsilon", 1e-2)
                     if samplewise_halting:
                         newly_halted = step_active_mask & (delta < epsilon)
