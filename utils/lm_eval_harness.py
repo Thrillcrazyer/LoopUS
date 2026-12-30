@@ -22,9 +22,40 @@ import torch.nn.functional as F
 import lm_eval
 from lm_eval.api.model import LM
 from lm_eval.api.instance import Instance
+from lm_eval.utils import get_rolling_token_windows
 from tqdm.auto import tqdm
 
 from models.modeling_lds import LDSForCausalLM
+
+
+def _prefix_token_id(tokenizer) -> int:
+    """Match lm-eval's default BOS/EOS context convention."""
+    bos = getattr(tokenizer, "bos_token_id", None)
+    return bos if bos is not None else tokenizer.eos_token_id
+
+
+def _causal_scoring_pair(
+    context_ids: Sequence[int],
+    continuation_ids: Sequence[int],
+    prefix_id: int,
+    max_length: int,
+) -> tuple[list[int], list[int]]:
+    """Keep one predictor position per continuation token."""
+    context = list(context_ids)
+    targets = list(continuation_ids)
+    if not context:
+        if targets and targets[0] == prefix_id:
+            context = targets[:1]
+            targets = targets[1:]
+        else:
+            context = [prefix_id]
+    if len(targets) > max_length:
+        raise ValueError("Continuation exceeds max_length; use rolling loglikelihood")
+
+    # The final target need not be fed back to the model. Retain at least
+    # one input token even when there is no target to score.
+    inputs = (context + targets[:-1])[-max_length:] if targets else context[-max_length:]
+    return inputs, targets
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -183,42 +214,35 @@ class DDDModelAdapter(LM):
         for i in self._batch_starts(len(requests), "DDD loglikelihood", disable_tqdm):
             batch = requests[i : i + self._batch_size]
 
-            # Encode each request
+            # Encode each request. Targets are separate from model inputs,
+            # so even a full-length continuation has a predictor for each token.
             all_input_ids = []
-            cont_lengths = []
+            all_target_ids = []
             for req in batch:
                 ctx, cont = cast(tuple[str, str], req.args)
-                ctx_ids = self._encode_text(ctx) if ctx else ()
-                cont_ids = self._encode_text(cont)
-                all_ids = ctx_ids + cont_ids
-
-                # Truncate from the left if needed
-                if len(all_ids) > self._max_length:
-                    all_ids = all_ids[-self._max_length:]
-                    # Recalculate cont_length after truncation
-                    cont_lengths.append(min(len(cont_ids), len(all_ids)))
-                else:
-                    cont_lengths.append(len(cont_ids))
-
-                all_input_ids.append(all_ids)
+                inputs, targets = _causal_scoring_pair(
+                    self._encode_text(ctx) if ctx else (),
+                    self._encode_text(cont),
+                    _prefix_token_id(self.tokenizer),
+                    self._max_length,
+                )
+                all_input_ids.append(inputs)
+                all_target_ids.append(targets)
 
             input_ids, attention_mask = self._left_pad_batch(all_input_ids)
             max_len = input_ids.shape[1]
 
             logits = self._model_forward(input_ids, attention_mask)
 
-            for j in range(len(batch)):
-                cont_len = cont_lengths[j]
-                seq_len = len(all_input_ids[j])
-                pad_offset = max_len - seq_len
-
-                # Only extract the positions needed for this continuation
-                logit_start = pad_offset + seq_len - cont_len - 1
-                logit_end = pad_offset + seq_len - 1
-                relevant_logits = logits[j, logit_start:logit_end]  # (cont_len, V)
+            for j, targets in enumerate(all_target_ids):
+                cont_len = len(targets)
+                if cont_len == 0:
+                    results.append((0.0, True))
+                    continue
+                relevant_logits = logits[j, max_len - cont_len : max_len]
                 relevant_log_probs = F.log_softmax(relevant_logits.float(), dim=-1)
 
-                target_ids = input_ids[j, logit_start + 1 : logit_end + 1]  # (cont_len,)
+                target_ids = torch.tensor(targets, dtype=torch.long, device=logits.device)
                 token_log_probs = relevant_log_probs.gather(1, target_ids.unsqueeze(1)).squeeze(1)
                 cont_logprob = token_log_probs.sum().item()
 
@@ -237,25 +261,19 @@ class DDDModelAdapter(LM):
         Returns ``list[float]`` (one total log-prob per request) as required
         by the ``lm_eval.api.model.LM`` base class.
         """
-        # Pre-compute all chunks: (request_index, chunk_token_ids, target_start)
-        all_chunks: list[tuple[int, list[int], int]] = []
+        # Each helper window separates model inputs from predicted tokens.
+        # No target is skipped or repeated at a window boundary.
+        all_chunks: list[tuple[int, list[int], list[int]]] = []
 
         for req_idx, req in enumerate(requests):
             (text,) = cast(tuple[str], req.args)
-            token_ids = self._encode_text(text)
-            total_len = len(token_ids)
-
-            if total_len == 0:
-                continue
-
-            stride = self._max_length // 2 or 1
-            for begin in range(0, total_len, stride):
-                end = min(begin + self._max_length, total_len)
-                chunk_ids = token_ids[begin:end]
-                target_start = stride if begin > 0 else 1
-                all_chunks.append((req_idx, chunk_ids, target_start))
-                if end >= total_len:
-                    break
+            for inputs, targets in get_rolling_token_windows(
+                list(self._encode_text(text)),
+                prefix_token=_prefix_token_id(self.tokenizer),
+                max_seq_len=self._max_length,
+                context_len=1,
+            ):
+                all_chunks.append((req_idx, inputs, targets))
 
         # Process chunks in batches
         request_logprobs: dict[int, float] = defaultdict(float)
@@ -268,19 +286,10 @@ class DDDModelAdapter(LM):
 
             logits = self._model_forward(input_ids, attention_mask)
 
-            for j, (req_idx, chunk_ids, target_start) in enumerate(batch):
-                chunk_len = len(chunk_ids)
-                pad_offset = max_len - chunk_len
-
-                logit_start = pad_offset + target_start - 1
-                logit_end = pad_offset + chunk_len - 1
-
-                if logit_start >= logit_end:
-                    continue
-
-                relevant_logits = logits[j, logit_start:logit_end]
+            for j, (req_idx, _, targets) in enumerate(batch):
+                relevant_logits = logits[j, max_len - len(targets) : max_len]
                 relevant_log_probs = F.log_softmax(relevant_logits.float(), dim=-1)
-                target_ids = input_ids[j, pad_offset + target_start : pad_offset + chunk_len]
+                target_ids = torch.tensor(targets, dtype=torch.long, device=logits.device)
                 request_logprobs[req_idx] += (
                     relevant_log_probs.gather(1, target_ids.unsqueeze(1)).squeeze(1).sum().item()
                 )
@@ -460,18 +469,17 @@ class OriginalModelAdapter(LM):
         for i in self._batch_starts(len(requests), "HF loglikelihood", disable_tqdm):
             batch = requests[i : i + self._batch_size]
             all_input_ids = []
-            cont_lengths = []
+            all_target_ids = []
             for req in batch:
                 ctx, cont = cast(tuple[str, str], req.args)
-                ctx_ids = self.tokenizer.encode(ctx, add_special_tokens=False) if ctx else []
-                cont_ids = self.tokenizer.encode(cont, add_special_tokens=False)
-                all_ids = ctx_ids + cont_ids
-                if len(all_ids) > self._max_length:
-                    all_ids = all_ids[-self._max_length:]
-                    cont_lengths.append(min(len(cont_ids), len(all_ids)))
-                else:
-                    cont_lengths.append(len(cont_ids))
-                all_input_ids.append(all_ids)
+                inputs, targets = _causal_scoring_pair(
+                    self.tokenizer.encode(ctx, add_special_tokens=False) if ctx else [],
+                    self.tokenizer.encode(cont, add_special_tokens=False),
+                    _prefix_token_id(self.tokenizer),
+                    self._max_length,
+                )
+                all_input_ids.append(inputs)
+                all_target_ids.append(targets)
 
             max_len = max(len(ids) for ids in all_input_ids)
             padded_ids = []
@@ -486,17 +494,15 @@ class OriginalModelAdapter(LM):
             logits = self._model_forward(input_ids, attention_mask)
             logits_device = logits.device
 
-            for j in range(len(batch)):
-                cont_len = cont_lengths[j]
-                seq_len = len(all_input_ids[j])
-                pad_offset = max_len - seq_len
-
-                logit_start = pad_offset + seq_len - cont_len - 1
-                logit_end = pad_offset + seq_len - 1
-                relevant_logits = logits[j, logit_start:logit_end]
+            for j, targets in enumerate(all_target_ids):
+                cont_len = len(targets)
+                if cont_len == 0:
+                    results.append((0.0, True))
+                    continue
+                relevant_logits = logits[j, max_len - cont_len : max_len]
                 relevant_log_probs = F.log_softmax(relevant_logits.float(), dim=-1)
 
-                target_ids = input_ids[j, logit_start + 1 : logit_end + 1].to(logits_device)
+                target_ids = torch.tensor(targets, dtype=torch.long, device=logits_device)
                 token_log_probs = relevant_log_probs.gather(1, target_ids.unsqueeze(1)).squeeze(1)
                 cont_logprob = token_log_probs.sum().item()
 
@@ -516,25 +522,20 @@ class OriginalModelAdapter(LM):
         for req in request_iterator:
             (text,) = cast(tuple[str], req.args)
             token_ids = self.tokenizer.encode(text, add_special_tokens=False)
-            total_len = len(token_ids)
-            if total_len == 0:
-                results.append(0.0)
-                continue
             total_logprob = 0.0
-            stride = self._max_length // 2 or 1
-            for begin in range(0, total_len, stride):
-                end = min(begin + self._max_length, total_len)
-                chunk_ids = token_ids[begin:end]
-                input_ids = torch.tensor([chunk_ids], dtype=torch.long)
+            for inputs, targets in get_rolling_token_windows(
+                token_ids,
+                prefix_token=_prefix_token_id(self.tokenizer),
+                max_seq_len=self._max_length,
+                context_len=1,
+            ):
+                input_ids = torch.tensor([inputs], dtype=torch.long)
                 attention_mask = torch.ones_like(input_ids)
                 logits = self._model_forward(input_ids, attention_mask)
-                target_start = max(1, begin - (begin - stride) if begin > 0 else 1)
-                relevant_logits = logits[0, target_start - 1 : len(chunk_ids) - 1]
+                relevant_logits = logits[0, -len(targets):]
                 relevant_log_probs = F.log_softmax(relevant_logits.float(), dim=-1)
-                target_ids = torch.tensor(chunk_ids[target_start:], dtype=torch.long, device=logits.device)
+                target_ids = torch.tensor(targets, dtype=torch.long, device=logits.device)
                 total_logprob += relevant_log_probs.gather(1, target_ids.unsqueeze(1)).squeeze(1).sum().item()
-                if end >= total_len:
-                    break
             results.append(total_logprob)
         return results
 
